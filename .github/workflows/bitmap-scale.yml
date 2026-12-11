@@ -1,0 +1,29 @@
+name: Bitmap scale profiling
+on:
+  push:
+    branches: [research/hybrid-kernel]
+    paths: ['research/bitmap_scale.c', '.github/workflows/bitmap-scale.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  profile:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        opt: ['-O2', '-O3', '-Os']
+        slots: [64, 1024, 4096, 65536, 262144]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and compare
+        run: |
+          ${{ matrix.cc }} ${{ matrix.opt }} -std=gnu11 -Wall -Wextra -Werror -DN=${{ matrix.slots }} research/bitmap_scale.c -o probe
+          ./probe > results.txt
+          while IFS= read -r line; do echo "::notice::${{ matrix.cc }} ${{ matrix.opt }} $line"; done < results.txt
+          size probe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scale-${{ matrix.cc }}-${{ matrix.opt }}-${{ matrix.slots }}
+          path: results.txt
