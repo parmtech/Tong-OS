@@ -11,7 +11,7 @@ jobs:
       - name: Install emulator and boot tooling
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-common xorriso gcc-multilib
+          sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-common xorriso mtools gcc-multilib
       - name: Build independent minimal kernel
         shell: bash
         run: |
@@ -58,6 +58,7 @@ jobs:
             while(*s){while(!(inb(0x3fd)&32)){} outb(0x3f8,*s++);}
           }
           static volatile u32 scratch[1024];
+          extern const char *scheduler_selftest(void);
           void kernel_main(u32 magic){
             serial_init();
             if(magic!=0x2badb002){print("BOOT_FAIL\n");outb(0xf4,0x11);return;}
@@ -69,6 +70,14 @@ jobs:
             for(u32 i=0;i<100000;i++){x^=x<<13;x^=x>>17;x^=x<<5;}
             if(x==0){print("COMPUTE_FAIL\n");outb(0xf4,0x11);return;}
             print("COMPUTE_OK\n");
+            const char *failure = scheduler_selftest();
+            if (failure) {
+              print(failure);
+              print("\n");
+              outb(0xf4,0x11);
+              return;
+            }
+            print("SCHED_OK\n");
             print("KERNEL_SMOKE_OK\n");
             outb(0xf4,0x10);
           }
@@ -80,32 +89,33 @@ jobs:
             .multiboot : { KEEP(*(.multiboot)) }
             .text : { *(.text*) }
             .rodata : { *(.rodata*) }
+            . = ALIGN(4096);
             .data : { *(.data*) }
             .bss : { *(COMMON) *(.bss*) }
           }
           EOF
           gcc -m32 -ffreestanding -fno-pie -fno-stack-protector -O2 -c kernel.c -o kernel.o
+          gcc -m32 -std=gnu11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-pie -fno-stack-protector -c bitmap_kernel_test.c -o scheduler.o
           gcc -m32 -c boot.S -o boot.o
-          ld -m elf_i386 --build-id=none -T linker.ld -o iso/boot/tong.elf boot.o kernel.o
+          ld -m elf_i386 --build-id=none -T linker.ld -o iso/boot/tong.elf boot.o kernel.o scheduler.o
           readelf -lSW iso/boot/tong.elf
           grub-file --is-x86-multiboot iso/boot/tong.elf || { echo "::error title=Multiboot::Header not recognized"; exit 1; }
           printf '%s\n' 'set timeout=0' 'set default=0' 'menuentry Tong {' ' multiboot /boot/tong.elf' ' boot' '}' > iso/boot/grub/grub.cfg
-          grub-mkrescue -o tong.iso iso
-      - name: Verify boot and memory smoke at three RAM sizes
+      - name: Test ready queues on three direct Multiboot boots
         shell: bash
         run: |
-          set -eu
           cd research
-          for ram in 32 64 128; do
-            rc=0
-            timeout 30s qemu-system-i386 -m "$ram" -cdrom tong.iso -display none -serial "file:boot-$ram.log" -monitor none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 || rc=$?
-            cat "boot-$ram.log"
-            test "$rc" -eq 33
-            for marker in BOOT_OK MEM_OK COMPUTE_OK KERNEL_SMOKE_OK; do
-              grep -qx "$marker" "boot-$ram.log"
-            done
-            echo "::notice title=Freestanding smoke::RAM ${ram} MiB boot and scratch memory verified"
-          done
+          bash check-boot.sh direct
+      - name: Package GRUB ISO and repeat scheduler checks
+        shell: bash
+        run: |
+          set -eo pipefail
+          cd research
+          grub-mkrescue -o tong.iso iso 2>&1 | tee iso-build.log || {
+            tail -n 12 iso-build.log | while IFS= read -r line; do echo "::error title=GRUB ISO::$line"; done
+            exit 1
+          }
+          bash check-boot.sh iso
       - uses: actions/upload-artifact@v4
         if: always()
         with:

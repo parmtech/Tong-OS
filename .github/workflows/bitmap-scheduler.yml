@@ -2,7 +2,7 @@ name: Bitmap scheduler prototype
 on:
   push:
     branches: [research/hybrid-kernel]
-    paths: ['research/bitmap_scheduler.c', '.github/workflows/bitmap-scheduler.yml']
+    paths: ['research/bitmap_scheduler.c', 'research/bitmap_ready.h', '.github/workflows/bitmap-scheduler.yml']
   workflow_dispatch:
 permissions:
   contents: read
