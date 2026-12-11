@@ -1,0 +1,28 @@
+name: Hybrid readable results
+on:
+  push:
+    branches: [research/hybrid-kernel]
+    paths: ['.github/workflows/hybrid-results-readable.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        opt: ['-O2', '-O3', '-Os']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure
+        run: |
+          ${{ matrix.cc }} ${{ matrix.opt }} -std=gnu11 -Wall -Wextra -Werror research/hybrid_probe.c -o probe
+          for i in 1 2 3 4 5; do ./probe; done > results.txt
+          while IFS= read -r line; do echo "::notice::${{ matrix.cc }} ${{ matrix.opt }} $line"; done < results.txt
+          size probe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: readable-${{ matrix.cc }}-${{ matrix.opt }}
+          path: results.txt
