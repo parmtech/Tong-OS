@@ -1,0 +1,187 @@
+name: Extended kernel ABI chain research
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  abi-matrix:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.14.1'
+      - name: Generate and build equivalent ABI probes
+        shell: bash
+        run: |
+          set -eux
+          mkdir -p matrix
+          cd matrix
+          cat > provider.c <<'EOF'
+          #include <stdint.h>
+          #ifdef __cplusplus
+          extern "C"
+          #endif
+          uint64_t probe(uint64_t x, uint64_t n) {
+            while(n--) { x ^= x<<13; x ^= x>>7; x ^= x<<17; }
+            return x;
+          }
+          EOF
+          cat > provider.rs <<'EOF'
+          #[no_mangle]
+          pub extern "C" fn probe(mut x:u64,n:u64)->u64 {
+            for _ in 0..n {x^=x<<13;x^=x>>7;x^=x<<17;} x
+          }
+          EOF
+          cat > provider.zig <<'EOF'
+          export fn probe(seed: u64,n:u64) u64 {
+            var x=seed; var i:u64=0;
+            while(i<n):(i+=1){x^=x<<13;x^=x>>7;x^=x<<17;} return x;
+          }
+          EOF
+          cat > caller.c <<'EOF'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #ifdef __cplusplus
+          extern "C"
+          #endif
+          uint64_t probe(uint64_t,uint64_t);
+          int main(int argc,char **argv){
+            uint64_t calls=strtoull(argv[1],0,10),batch=strtoull(argv[2],0,10),x=1;
+            while(calls--) x=probe(x,batch);
+            printf("%llu\n",(unsigned long long)x);
+          }
+          EOF
+          cat > caller.rs <<'EOF'
+          extern "C" {fn probe(x:u64,n:u64)->u64;}
+          fn main(){let a:Vec<String>=std::env::args().collect();let calls:u64=a[1].parse().unwrap();let batch:u64=a[2].parse().unwrap();let mut x=1;for _ in 0..calls{x=unsafe{probe(x,batch)}}println!("{}",x);}
+          EOF
+          cat > caller.zig <<'EOF'
+          const std=@import("std");
+          extern fn probe(u64,u64) u64;
+          pub fn main() !void {
+            var args=std.process.args(); _=args.next();
+            const calls=try std.fmt.parseInt(u64,args.next().?,10);
+            const batch=try std.fmt.parseInt(u64,args.next().?,10);
+            var x:u64=1; var i:u64=0;
+            while(i<calls):(i+=1){x=probe(x,batch);}
+            try std.io.getStdOut().writer().print("{d}\n",.{x});
+          }
+          EOF
+          # Compile caller/provider modules with identical C ABI; intermediate stages forward calls.
+          cat > chain.c <<'EOF'
+          #include <stdint.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          extern uint64_t next_probe(uint64_t,uint64_t);
+          uint64_t chain_probe(uint64_t x,uint64_t n){return next_probe(x,n);}
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF
+          cat > chain.rs <<'EOF'
+          extern "C" {fn next_probe(x:u64,n:u64)->u64;}
+          #[no_mangle]
+          pub extern "C" fn chain_probe(x:u64,n:u64)->u64 {unsafe{next_probe(x,n)}}
+          EOF
+          cat > chain.zig <<'EOF'
+          extern fn next_probe(u64,u64) u64;
+          export fn chain_probe(x:u64,n:u64) u64 {return next_probe(x,n);}
+          EOF
+          mkdir -p obj
+          gcc -O3 -c provider.c -o obj/provider-c.o
+          g++ -O3 -x c++ -c provider.c -o obj/provider-cpp.o
+          rustc --edition=2021 -O --crate-type lib --emit=obj provider.rs -o obj/provider-rust.o
+          zig build-obj -O ReleaseFast provider.zig -femit-bin=obj/provider-zig.o
+          gcc -O3 -c chain.c -o obj/chain-c.o
+          g++ -O3 -x c++ -c chain.c -o obj/chain-cpp.o
+          rustc --edition=2021 -O --crate-type lib --emit=obj chain.rs -o obj/chain-rust.o
+          zig build-obj -O ReleaseFast chain.zig -femit-bin=obj/chain-zig.o
+          gcc -O3 -c caller.c -o obj/caller-c.o
+          g++ -O3 -x c++ -c caller.c -o obj/caller-cpp.o
+      - name: Build and validate distinct-language chains
+        shell: bash
+        run: |
+          set -eu
+          cd matrix
+          python3 - <<'PY'
+          import itertools, subprocess, pathlib
+          langs=['c','cpp','rust','zig']
+          def run(*args):
+              subprocess.run(args,check=True)
+          # All 24 three-language and 24 four-language permutations.
+          for length in (3,4):
+              for chain in itertools.permutations(langs,length):
+                  name='-'.join(chain)
+                  objects=[]
+                  for i,lang in enumerate(chain[1:],1):
+                      target=f'{name}-{i}.o'
+                      terminal=i==length-1
+                      source=f'obj/{"provider" if terminal else "chain"}-{lang}.o'
+                      args=['objcopy','--redefine-sym',f'{"probe" if terminal else "chain_probe"}={"probe" if i==1 else "stage"+str(i)}']
+                      if not terminal:
+                          args+=['--redefine-sym',f'next_probe=stage{i+1}']
+                      run(*args,source,target)
+                      objects.append(target)
+                  first=chain[0]
+                  if first in ('c','cpp'):
+                      run('gcc',f'obj/caller-{first}.o',*objects,'-o',name)
+                  elif first=='rust':
+                      run('ar','rcs',f'lib{name}.a',*objects)
+                      run('rustc','--edition=2021','-O','caller.rs','-L','native=.','-l',f'static={name}','-o',name)
+                  else:
+                      run('zig','build-exe','-O','ReleaseFast','caller.zig',*objects,'-lc',f'-femit-bin={name}')
+                  result=subprocess.check_output(['./'+name,'1','1'],text=True).strip()
+                  if result!='1082269761':
+                      raise RuntimeError(f'{name}: checksum {result}')
+          PY
+      - name: Measure all 48 chains
+        shell: bash
+        run: |
+          set -eu
+          cd matrix
+          python3 - <<'PY'
+          import csv,itertools,os,random,statistics,subprocess,time
+          langs=['c','cpp','rust','zig']
+          chains=['-'.join(x) for n in (3,4) for x in itertools.permutations(langs,n)]
+          modes={'fine':(10000000,1),'batch':(10000,1000)}
+          expected=1
+          for _ in range(10000000):
+              expected^=(expected<<13)&((1<<64)-1);expected^=expected>>7;expected^=(expected<<17)&((1<<64)-1)
+          rows=[]
+          rng=random.Random(42)
+          for trial in range(7):
+              cases=list(itertools.product(chains,modes));rng.shuffle(cases)
+              for chain,mode in cases:
+                  calls,batch=modes[mode]
+                  t=time.perf_counter_ns()
+                  out=subprocess.check_output(['/usr/bin/time','-f','%U,%S,%M','-o','timing.txt','./'+chain,str(calls),str(batch)],text=True)
+                  elapsed=(time.perf_counter_ns()-t)/1e6
+                  if out.strip()!=str(expected):raise RuntimeError(f'{chain}/{mode}: invalid checksum')
+                  u,s,rss=open('timing.txt').read().strip().split(',')
+                  rows.append([chain,mode,trial+1,elapsed,float(u)+float(s),int(rss),os.path.getsize(chain)])
+          with open('metrics.csv','w') as f:
+              w=csv.writer(f);w.writerow(['chain','mode','trial','wall_ms','cpu_s','rss_kib','binary_bytes']);w.writerows(rows)
+          summary=[]
+          for chain,mode in itertools.product(chains,modes):
+              group=[r for r in rows if r[:2]==[chain,mode]]
+              summary.append([chain,mode,*[round(statistics.median(r[i] for r in group),3) for i in (3,4,5,6)]])
+          with open('summary.csv','w') as f:
+              w=csv.writer(f);w.writerow(['chain','mode','median_wall_ms','median_cpu_s','median_rss_kib','binary_bytes']);w.writerows(summary)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('### Static userspace ABI chains (not kernel IPC)\n~~~csv\n'+open('summary.csv').read()+'~~~\n')
+          for mode in modes:
+              for length in (3,4):
+                  group=[r for r in summary if r[1]==mode and len(r[0].split('-'))==length]
+                  for i,label in [(2,'wall'),(4,'RSS'),(5,'size')]:
+                      best=min(group,key=lambda r:r[i])
+                      print('::notice title=Chain '+str(length)+' '+mode+' '+label+'::'+'/'.join(map(str,best)))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extended-abi-chain-results
+          path: |
+            matrix/metrics.csv
+            matrix/summary.csv
