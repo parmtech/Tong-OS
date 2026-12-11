@@ -63,6 +63,12 @@ jobs:
             done
           done
           cat results/metrics.csv
+          {
+            echo '### Benchmark results (raw CSV)'
+            echo '~~~csv'
+            cat results/metrics.csv
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: language-dry-run
