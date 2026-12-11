@@ -1,0 +1,27 @@
+name: Hybrid kernel research probe
+on:
+  push:
+    branches: [research/hybrid-kernel]
+    paths: ['research/hybrid_probe.c', '.github/workflows/hybrid-kernel-probe.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        opt: ['-O2', '-O3', '-Os']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and measure
+        run: |
+          ${{ matrix.cc }} ${{ matrix.opt }} -std=gnu11 -Wall -Wextra -Werror research/hybrid_probe.c -o probe
+          size probe
+          for i in 1 2 3 4 5; do ./probe; done | tee results.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.cc }}-${{ matrix.opt }}
+          path: results.txt
