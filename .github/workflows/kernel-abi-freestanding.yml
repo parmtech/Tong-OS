@@ -1,0 +1,170 @@
+name: Freestanding ordered ABI pair comparison
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        lang: [c, cpp, rust, zig]
+        caller: [c, cpp, rust, zig]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-unknown-linux-gnu
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.14.1'
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 gcc-multilib
+      - name: Build shared boot harness and language-specific workload
+        shell: bash
+        env:
+          LANG_CASE: ${{ matrix.lang }}
+          CALLER_CASE: ${{ matrix.caller }}
+        run: |
+          set -eux
+          trap 'echo "::error title=Build diagnostic::$LANG_CASE line $LINENO: $BASH_COMMAND"' ERR
+          mkdir -p out
+          cd out
+          cat > boot.S <<'EOF'
+          .section .multiboot,"a"
+          .align 4
+          .long 0x1badb002,0,-0x1badb002
+          .section .bss
+          .align 16
+          .skip 16384
+          stack_top:
+          .section .text
+          .global _start
+          _start:
+            cli
+            cld
+            mov $stack_top,%esp
+            and $-16,%esp
+            call main_kernel
+          1: hlt
+            jmp 1b
+          .section .note.GNU-stack,"",@progbits
+          EOF
+          cat > link.ld <<'EOF'
+          ENTRY(_start)
+          SECTIONS {
+            . = 1M;
+            .multiboot : { KEEP(*(.multiboot)) }
+            .text : { *(.text*) }
+            .rodata : { *(.rodata*) }
+            .data : { *(.data*) }
+            .bss : { *(COMMON) *(.bss*) }
+          }
+          EOF
+          cat > harness.c <<'EOF'
+          typedef unsigned int u32;
+          extern u32 chain(u32,u32);
+          static inline void outb(unsigned short p,unsigned char x){__asm__ volatile("outb %0,%1"::"a"(x),"Nd"(p));}
+          static inline unsigned char inb(unsigned short p){unsigned char x;__asm__ volatile("inb %1,%0":"=a"(x):"Nd"(p));return x;}
+          static void put(char c){while(!(inb(0x3fd)&32)){}outb(0x3f8,c);}
+          static void print(const char *s){while(*s)put(*s++);}
+          static void hex(u32 x){for(int i=28;i>=0;i-=4)put("0123456789abcdef"[(x>>i)&15]);put(10);}
+          static inline unsigned long long ticks(void){u32 a,d;__asm__ volatile("lfence; rdtsc; lfence":"=a"(a),"=d"(d)::"memory");return ((unsigned long long)d<<32)|a;}
+          void main_kernel(void){
+            outb(0x3f9,0);outb(0x3fb,0x80);outb(0x3f8,1);outb(0x3f9,0);outb(0x3fb,3);outb(0x3fa,0xc7);outb(0x3fc,3);
+            for(u32 i=0;i<7;i++){
+              unsigned long long a=ticks();
+              u32 result=chain(1,1000000);
+              unsigned long long b=ticks();
+              print("CHECKSUM=");hex(result);
+              print("TICKS=");hex((u32)((b-a)>>32));hex((u32)(b-a));
+            }
+            print("DONE\n");outb(0xf4,0x10);
+          }
+          EOF
+          cat > work.c <<'EOF'
+          typedef unsigned int u32;
+          #ifdef __cplusplus
+          extern "C"
+          #endif
+          u32 work(u32 x,u32 n){while(n--){x^=x<<13;x^=x>>17;x^=x<<5;}return x;}
+          EOF
+          cat > work.rs <<'EOF'
+          #![no_std]
+          #[no_mangle]
+          pub extern "C" fn work(mut x:u32,n:u32)->u32{for _ in 0..n{x^=x<<13;x^=x>>17;x^=x<<5;}x}
+          EOF
+          cat > work.zig <<'EOF'
+          export fn work(seed:u32,n:u32) u32 {var x=seed;var i:u32=0;while(i<n):(i+=1){x^=x<<13;x^=x>>17;x^=x<<5;}return x;}
+          EOF
+          gcc -m32 -c boot.S -o boot.o
+          gcc -m32 -O2 -ffreestanding -fno-pie -fno-stack-protector -c harness.c -o harness.o
+          case "$LANG_CASE" in
+            c) gcc -m32 -O3 -ffreestanding -fno-pie -fno-stack-protector -c work.c -o work.o ;;
+            cpp) g++ -m32 -O3 -ffreestanding -fno-pie -fno-stack-protector -fno-exceptions -fno-rtti -x c++ -c work.c -o work.o ;;
+            rust) rustc --edition=2021 --target i686-unknown-linux-gnu --crate-type lib --emit=obj -C opt-level=3 -C panic=abort -C relocation-model=static work.rs -o work.o ;;
+            zig) zig build-obj -target x86-freestanding-none -O ReleaseFast work.zig -femit-bin=work.o ;;
+          esac
+          cat > chain.c <<'EOF'
+          typedef unsigned int u32;
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+          extern u32 work(u32,u32);
+          u32 chain(u32 x,u32 n){for(u32 i=0;i<n;i++)x=work(x,1);return x;}
+          #ifdef __cplusplus
+          }
+          #endif
+          EOF
+          cat > chain.rs <<'EOF'
+          #![no_std]
+          extern "C" {fn work(x:u32,n:u32)->u32;}
+          #[no_mangle]
+          pub extern "C" fn chain(mut x:u32,n:u32)->u32{for _ in 0..n{x=unsafe{work(x,1)}}x}
+          EOF
+          cat > chain.zig <<'EOF'
+          extern fn work(u32,u32) u32;
+          export fn chain(seed:u32,n:u32) u32 {var x=seed;var i:u32=0;while(i<n):(i+=1){x=work(x,1);}return x;}
+          EOF
+          case "$CALLER_CASE" in
+            c) gcc -m32 -O3 -ffreestanding -fno-pie -fno-stack-protector -c chain.c -o chain.o ;;
+            cpp) g++ -m32 -O3 -ffreestanding -fno-pie -fno-stack-protector -fno-exceptions -fno-rtti -x c++ -c chain.c -o chain.o ;;
+            rust) rustc --edition=2021 --target i686-unknown-linux-gnu --crate-type lib --emit=obj -C opt-level=3 -C panic=abort -C relocation-model=static chain.rs -o chain.o ;;
+            zig) zig build-obj -target x86-freestanding-none -O ReleaseFast chain.zig -femit-bin=chain.o ;;
+          esac
+          ld -m elf_i386 --build-id=none -T link.ld -o kernel.elf boot.o harness.o chain.o work.o
+          readelf -lSW kernel.elf
+          size kernel.elf
+      - name: Boot each language and verify computation
+        shell: bash
+        env:
+          LANG_CASE: ${{ matrix.lang }}
+          CALLER_CASE: ${{ matrix.caller }}
+        run: |
+          set -eu
+          cd out
+          for ram in 32 64 128; do
+            rc=0
+            timeout 30s qemu-system-i386 -cpu qemu32,+sse2 -m "$ram" -kernel kernel.elf -display none -serial "file:boot-$ram.log" -monitor none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=4 || rc=$?
+            cat "boot-$ram.log"
+            test "$rc" -eq 33
+          done
+          python3 - <<'PY'
+          import os,pathlib,statistics
+          expected=1
+          for _ in range(1000000):
+              expected^=(expected<<13)&0xffffffff;expected^=expected>>17;expected^=(expected<<5)&0xffffffff
+          for ram in (32,64,128):
+              lines=pathlib.Path(f'boot-{ram}.log').read_text().splitlines()
+              checks=[int(x.split('=')[1],16) for x in lines if x.startswith('CHECKSUM=')]
+              assert checks==[expected]*7 and 'DONE' in lines
+              cycles=[int(x.split('=')[1]+lines[i+1],16) for i,x in enumerate(lines) if x.startswith('TICKS=')]
+              assert len(cycles)==7
+              print(f'::notice title=Kernel pair::{os.environ["CALLER_CASE"]}->{os.environ["LANG_CASE"]} RAM={ram} MiB median virtual TSC ticks={statistics.median(cycles)} ELF bytes={os.path.getsize("kernel.elf")}')
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-pair-${{ matrix.caller }}-${{ matrix.lang }}
+          path: out/
