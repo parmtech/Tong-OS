@@ -1,0 +1,114 @@
+name: Freestanding kernel boot research
+on: [workflow_dispatch, push]
+permissions:
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install emulator and boot tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 grub-pc-bin grub-common xorriso gcc-multilib
+      - name: Build independent minimal kernel
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p research/iso/boot/grub
+          cd research
+          cat > boot.S <<'EOF'
+          .section .multiboot,"a"
+          .align 4
+          .long 0x1badb002, 0, -(0x1badb002)
+          .section .bss
+          .align 16
+          stack_bottom:
+          .skip 16384
+          stack_top:
+          .section .text
+          .global _start
+          _start:
+            cli
+            cld
+            mov $stack_top, %esp
+            and $-16, %esp
+            sub $12, %esp
+            push %eax
+            call kernel_main
+          1: hlt
+            jmp 1b
+          .section .note.GNU-stack,"",@progbits
+          EOF
+          cat > kernel.c <<'EOF'
+          typedef unsigned int u32;
+          static inline void outb(unsigned short port,unsigned char value){
+            __asm__ volatile("outb %0,%1"::"a"(value),"Nd"(port));
+          }
+          static inline unsigned char inb(unsigned short port){
+            unsigned char value; __asm__ volatile("inb %1,%0":"=a"(value):"Nd"(port)); return value;
+          }
+          static void serial_init(void){
+            outb(0x3f9,0);outb(0x3fb,0x80);outb(0x3f8,1);outb(0x3f9,0);
+            outb(0x3fb,3);outb(0x3fa,0xc7);outb(0x3fc,3);
+          }
+          static void print(const char *s){
+            while(*s){while(!(inb(0x3fd)&32)){} outb(0x3f8,*s++);}
+          }
+          static volatile u32 scratch[1024];
+          void kernel_main(u32 magic){
+            serial_init();
+            if(magic!=0x2badb002){print("BOOT_FAIL\n");outb(0xf4,0x11);return;}
+            print("BOOT_OK\n");
+            for(u32 i=0;i<1024;i++)scratch[i]=i^0xa5a5a5a5u;
+            for(u32 i=0;i<1024;i++)if(scratch[i]!=(i^0xa5a5a5a5u)){print("MEM_FAIL\n");outb(0xf4,0x11);return;}
+            print("MEM_OK\n");
+            u32 x=1;
+            for(u32 i=0;i<100000;i++){x^=x<<13;x^=x>>17;x^=x<<5;}
+            if(x==0){print("COMPUTE_FAIL\n");outb(0xf4,0x11);return;}
+            print("COMPUTE_OK\n");
+            print("KERNEL_SMOKE_OK\n");
+            outb(0xf4,0x10);
+          }
+          EOF
+          cat > linker.ld <<'EOF'
+          ENTRY(_start)
+          SECTIONS {
+            . = 1M;
+            .multiboot : { KEEP(*(.multiboot)) }
+            .text : { *(.text*) }
+            .rodata : { *(.rodata*) }
+            .data : { *(.data*) }
+            .bss : { *(COMMON) *(.bss*) }
+          }
+          EOF
+          gcc -m32 -ffreestanding -fno-pie -fno-stack-protector -O2 -c kernel.c -o kernel.o
+          gcc -m32 -c boot.S -o boot.o
+          ld -m elf_i386 -T linker.ld -o iso/boot/tong.elf boot.o kernel.o
+          grub-file --is-x86-multiboot iso/boot/tong.elf
+          printf 'set timeout=0\nset default=0\nmenuentry Tong {\n multiboot /boot/tong.elf\n boot\n}\n' > iso/boot/grub/grub.cfg
+          grub-mkrescue -o tong.iso iso
+      - name: Verify boot and memory smoke at three RAM sizes
+        shell: bash
+        run: |
+          set -eu
+          cd research
+          for ram in 32 64 128; do
+            rc=0
+            timeout 30s qemu-system-i386 -m "$ram" -cdrom tong.iso -display none -serial "file:boot-$ram.log" -monitor none -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 || rc=$?
+            cat "boot-$ram.log"
+            test "$rc" -eq 33
+            for marker in BOOT_OK MEM_OK COMPUTE_OK KERNEL_SMOKE_OK; do
+              grep -qx "$marker" "boot-$ram.log"
+            done
+            echo "::notice title=Freestanding smoke::RAM ${ram} MiB boot and scratch memory verified"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: freestanding-kernel-smoke
+          path: |
+            research/*.log
+            research/*.iso
+            research/iso/boot/tong.elf
