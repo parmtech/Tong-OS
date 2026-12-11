@@ -73,6 +73,9 @@ jobs:
           g++ -O3 -shared -fPIC -x c++ provider.c -o libcppprobe.so
           rustc --edition=2021 -O --crate-type cdylib provider.rs -o librustprobe.so
           zig build-lib -dynamic -O ReleaseFast -fPIC provider.zig -femit-bin=libzigprobe.so
+          # Zig emits the source-derived SONAME libprovider.so; make it resolvable.
+          ln -sf libzigprobe.so libprovider.so
+          readelf -d libzigprobe.so | grep SONAME || true
           for p in c cpp rust zig; do
             gcc -O3 caller.c -L. -l"${p}probe" -o "c-$p"
             g++ -O3 -x c++ caller.c -L. -l"${p}probe" -o "cpp-$p"
