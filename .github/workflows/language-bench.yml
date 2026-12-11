@@ -63,6 +63,9 @@ jobs:
             done
           done
           cat results/metrics.csv
+          while IFS= read -r row; do
+            echo "::notice file=.github/workflows/language-bench.yml,line=1,title=Benchmark metric::$row"
+          done < results/metrics.csv
           {
             echo '### Benchmark results (raw CSV)'
             echo '~~~csv'
