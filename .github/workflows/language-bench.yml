@@ -1,0 +1,69 @@
+name: Language dry run
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: '0.14.1'
+      - name: Build equivalent workload
+        shell: bash
+        run: |
+          cat > probe.c <<'EOF'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          int main(int argc,char **argv){uint64_t n=strtoull(argv[1],0,10), x=1; for(uint64_t i=0;i<n;i++){x^=x<<13;x^=x>>7;x^=x<<17;} printf("%llu\n",(unsigned long long)x);}
+          EOF
+          cat > probe.rs <<'EOF'
+          fn main(){let n:u64=std::env::args().nth(1).unwrap().parse().unwrap();let mut x=1u64;for _ in 0..n{x^=x<<13;x^=x>>7;x^=x<<17;}println!("{}",x);}
+          EOF
+          cat > probe.zig <<'EOF'
+          const std = @import("std");
+          pub fn main() !void {
+              var args = std.process.args();
+              _ = args.next();
+              const n = try std.fmt.parseInt(u64, args.next().?, 10);
+              var x: u64 = 1;
+              var i: u64 = 0;
+              while (i < n) : (i += 1) {
+                  x ^= x << 13;
+                  x ^= x >> 7;
+                  x ^= x << 17;
+              }
+              try std.io.getStdOut().writer().print("{d}\n", .{x});
+          }
+          EOF
+          gcc -O3 probe.c -o c
+          g++ -x c++ -O3 probe.c -o cpp
+          clang -O3 probe.c -o clang-c
+          rustc -C opt-level=3 probe.rs -o rust
+          zig build-exe -O ReleaseFast probe.zig -femit-bin=zig-probe
+          gcc --version | head -1
+          clang --version | head -1
+          rustc --version
+          zig version
+          lscpu
+      - name: Verify and measure
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p results
+          expected=$(./c 100000000)
+          echo "language,trial,wall_seconds,user_seconds,system_seconds,max_rss_kb,binary_bytes" > results/metrics.csv
+          for i in {1..7}; do
+            for bin in $(printf '%s\n' c cpp clang-c rust zig-probe | shuf); do
+              /usr/bin/time -f "$bin,$i,%e,%U,%S,%M,$(stat -c%s "$bin")" -o results/metrics.csv -a ./"$bin" 100000000 > output
+              test "$(cat output)" = "$expected"
+            done
+          done
+          cat results/metrics.csv
+      - uses: actions/upload-artifact@v4
+        with:
+          name: language-dry-run
+          path: results/
