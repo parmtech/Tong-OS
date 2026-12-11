@@ -1,0 +1,27 @@
+name: Bitmap scheduler prototype
+on:
+  push:
+    branches: [research/hybrid-kernel]
+    paths: ['research/bitmap_scheduler.c', '.github/workflows/bitmap-scheduler.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        opt: ['-O2', '-O3', '-Os']
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and measure
+        run: |
+          ${{ matrix.cc }} ${{ matrix.opt }} -std=gnu11 -Wall -Wextra -Werror -DHOST_TEST research/bitmap_scheduler.c -o probe
+          for i in 1 2 3 4 5; do
+            result=$(./probe)
+            echo "::notice::${{ matrix.cc }} ${{ matrix.opt }} $result"
+          done
+          ${{ matrix.cc }} -O1 -g -fsanitize=undefined,address -DHOST_TEST research/bitmap_scheduler.c -o sanitized
+          ./sanitized
