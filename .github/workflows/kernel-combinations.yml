@@ -96,6 +96,15 @@ jobs:
               expected ^= (expected<<13)&mask
               expected ^= expected>>7
               expected ^= (expected<<17)&mask
+          def fail(message):
+              msg=str(message).replace('%','%25').replace('\r','%0D').replace('\n','%0A')
+              print('::error title=Benchmark diagnostic::'+msg,flush=True)
+              raise SystemExit(1)
+          for a,b in pairs:
+              exe=f'{a}-{b}'
+              p=subprocess.run(['./'+exe,'1','1'],capture_output=True,text=True)
+              if p.returncode or p.stdout.strip()!='1082269761':
+                  fail(f'Smoke {exe}: exit={p.returncode}, stdout={p.stdout}, stderr={p.stderr}')
           rows=[]
           rng=random.Random(42)
           for trial in range(7):
@@ -105,10 +114,17 @@ jobs:
                   exe=f'{a}-{b}'
                   calls,batch=modes[mode]
                   t=time.perf_counter_ns()
-                  result=subprocess.run(['/usr/bin/time','-f','%U,%S,%M','-o','timing.txt','./'+exe,str(calls),str(batch)],check=True,capture_output=True,text=True)
+                  result=subprocess.run(['/usr/bin/time','-f','%U,%S,%M','-o','timing.txt','./'+exe,str(calls),str(batch)],check=False,capture_output=True,text=True)
+                  if result.returncode:
+                      fail(f'{exe} {mode} trial {trial+1}: exit={result.returncode}, stderr={result.stderr}, stdout={result.stdout}')
                   elapsed=time.perf_counter_ns()-t
-                  assert int(result.stdout.strip())==expected,(a,b,mode,result.stdout)
-                  user,sys,rss=open('timing.txt').read().strip().split(',')
+                  if result.stdout.strip()!=str(expected):
+                      fail(f'Checksum {exe} {mode}: got {result.stdout.strip()}, expected {expected}')
+                  try:
+                      user,sys,rss=open('timing.txt').read().strip().split(',')
+                      float(user);float(sys);int(rss)
+                  except (ValueError,OSError) as e:
+                      fail(f'Timing parse {exe} {mode}: {e}')
                   rows.append([a,b,mode,trial+1,elapsed/1e6,float(user),float(sys),int(rss),os.path.getsize(exe)+os.path.getsize('lib'+b+'probe.so')])
           with open('metrics.csv','w') as f:
               w=csv.writer(f);w.writerow(['caller','provider','mode','trial','wall_ms','user_s','sys_s','rss_kb','combined_binary_bytes']);w.writerows(rows)
