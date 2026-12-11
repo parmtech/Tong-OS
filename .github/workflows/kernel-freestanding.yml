@@ -15,7 +15,8 @@ jobs:
       - name: Build independent minimal kernel
         shell: bash
         run: |
-          set -eu
+          set -eux
+          trap 'echo "::error title=Kernel build::Failed at shell line $LINENO: $BASH_COMMAND"' ERR
           mkdir -p research/iso/boot/grub
           cd research
           cat > boot.S <<'EOF'
@@ -85,9 +86,10 @@ jobs:
           EOF
           gcc -m32 -ffreestanding -fno-pie -fno-stack-protector -O2 -c kernel.c -o kernel.o
           gcc -m32 -c boot.S -o boot.o
-          ld -m elf_i386 -T linker.ld -o iso/boot/tong.elf boot.o kernel.o
-          grub-file --is-x86-multiboot iso/boot/tong.elf
-          printf 'set timeout=0\nset default=0\nmenuentry Tong {\n multiboot /boot/tong.elf\n boot\n}\n' > iso/boot/grub/grub.cfg
+          ld -m elf_i386 --build-id=none -T linker.ld -o iso/boot/tong.elf boot.o kernel.o
+          readelf -lSW iso/boot/tong.elf
+          grub-file --is-x86-multiboot iso/boot/tong.elf || { echo "::error title=Multiboot::Header not recognized"; exit 1; }
+          printf '%s\n' 'set timeout=0' 'set default=0' 'menuentry Tong {' ' multiboot /boot/tong.elf' ' boot' '}' > iso/boot/grub/grub.cfg
           grub-mkrescue -o tong.iso iso
       - name: Verify boot and memory smoke at three RAM sizes
         shell: bash
